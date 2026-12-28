@@ -1,0 +1,22 @@
+# LBF Glyph
+
+**Character map and font viewer** — part of [LBF Tools](https://github.com/LBF-Tools).
+
+[فارسی](README.fa.md)
+
+**Characters**
+- All ~320 Unicode blocks with a large, scrollable glyph grid in any installed font.
+- **Search by name** (`arrow double`, `farsi yeh`, `smiling`), by code (`U+06CC`, `1F600`) or by pasting a character.
+- Details: name, code point, block, category; **double-click to copy**, or *Copy as…* `U+`, HTML entity, JS / Rust / C
+  escapes, UTF-8 and UTF-16 bytes.
+- **Fonts with this character** lists every installed family that can show it.
+
+**Fonts**
+- All installed families with a filter and a preview in Latin, Persian, Arabic, Cyrillic, Greek, CJK and Devanagari, plus
+  your own text, at any size.
+- **Install fonts for yourself** (no administrator rights; drag font files onto the window) and uninstall them again
+  (to the Recycle Bin).
+
+Character data comes from the ICU library built into Windows 10 (1903+) and 11 — nothing is bundled.
+
+MIT License.

@@ -1,0 +1,8 @@
+{
+  "name": "LBF Glyph",
+  "exe": "lbfglyph",
+  "package": "lbf-glyph",
+  "shellextPackage": "",
+  "shellextDll": "",
+  "wingetId": "LBF-Tools.Glyph"
+}
