@@ -23,7 +23,7 @@ lbf-i18n = { workspace = true }
 lbf-ui = { workspace = true }
 lbf-text = { workspace = true }
 serde = { workspace = true }
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_DirectWrite", "Win32_Graphics_Gdi", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 lbf-build = { workspace = true }

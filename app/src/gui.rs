@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! Glyph window: Characters view (blocks, grid, details) and Fonts view (families, preview, install).
 
-use crate::fonts;
-use crate::unicode::{self, Block};
+use crate::fonts::{self, Store};
+use crate::unicode::{self, Block, Query};
 use lbf_core::{AppPaths, settings as cfg};
-use lbf_i18n::{Arg, num, tr, tr_args};
+use lbf_i18n::{Arg, count, num, tr, tr_args};
 use lbf_ui::dialogs::{self, Icon};
 use lbf_ui::font::FontKind;
 use lbf_ui::layout::Rect;
@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use windows::Win32::Foundation::{COLORREF, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::Controls::{LVN_ITEMCHANGED, NM_CUSTOMDRAW, NM_DBLCLK};
+use windows::Win32::UI::Controls::{
+    LIST_VIEW_ITEM_STATE_FLAGS, LVIS_SELECTED, LVITEMW, LVM_SETITEMSTATE, LVN_ITEMCHANGED, NM_CUSTOMDRAW, NM_DBLCLK, NMLISTVIEW,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const ID_VIEW_CHARS: u16 = 100;
@@ -39,7 +41,8 @@ const ID_UNINSTALL: u16 = 115;
 const ID_STATUS: u16 = 116;
 const MSG_NAMES: u32 = lbf_ui::WM_TOOL + 1;
 const MSG_INIT: u32 = lbf_ui::WM_TOOL + 2;
-const MAX_RESULTS: usize = 5000;
+/// Saves the settings a moment after the last change of the size slider or the sample text.
+const TIMER_SAVE: usize = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -87,6 +90,8 @@ struct App {
     view: View,
     ui: Option<Ui>,
     blocks: Vec<Block>,
+    /// The block to go back to when the search box is emptied.
+    block: usize,
     cps: Vec<u32>,
     top_row: usize,
     sel: Option<u32>,
@@ -95,7 +100,10 @@ struct App {
     preview: Rect,
     families: Vec<String>,
     shown_fonts: Vec<usize>,
-    font_filter_cp: Option<u32>,
+    /// A character, and the families that have it.
+    font_filter: Option<(u32, Vec<String>)>,
+    /// Changed settings wait for `TIMER_SAVE`.
+    unsaved: bool,
     names: Option<Arc<Vec<(u32, String)>>>,
     names_loading: bool,
     initial: Option<String>,
@@ -109,6 +117,7 @@ pub fn run(paths: AppPaths, fonts_view: bool, initial: Option<String>) {
         view: if fonts_view { View::Fonts } else { View::Chars },
         ui: None,
         blocks: vec![],
+        block: 0,
         cps: vec![],
         top_row: 0,
         sel: None,
@@ -117,7 +126,8 @@ pub fn run(paths: AppPaths, fonts_view: bool, initial: Option<String>) {
         preview: Rect::default(),
         families: vec![],
         shown_fonts: vec![],
-        font_filter_cp: None,
+        font_filter: None,
+        unsaved: false,
         names: None,
         names_loading: false,
         initial,
@@ -150,13 +160,43 @@ const SAMPLES: &[&str] = &[
     "!@#$%&*()[]{}<>/\\|~ “quotes” — – …",
 ];
 
+/// "1 thing", "2 things": the text gets the number twice, to choose the form (`n`) and to show (`count`).
+fn counted(id: &str, n: usize, more: &[(&str, Arg)]) -> String {
+    let mut a = vec![("n", Arg::from(n)), ("count", Arg::from(count(n as u64)))];
+    a.extend_from_slice(more);
+    tr_args(id, &a)
+}
+
+/// Drawing flag for a text that reads right to left or not. In the mirrored window of a right-to-left language the flag means
+/// the opposite. Without it, "(" would be drawn as ")" there.
+fn reading(rtl: bool) -> DRAW_TEXT_FORMAT {
+    if rtl != lbf_i18n::is_rtl() { DT_RTLREADING } else { DRAW_TEXT_FORMAT(0) }
+}
+
+/// Does the first letter belong to a right-to-left script (Hebrew to Arabic Extended, and their presentation forms)?
+fn reads_rtl(s: &str) -> bool {
+    s.chars()
+        .find(|c| c.is_alphabetic())
+        .is_some_and(|c| matches!(c as u32, 0x590..=0x8FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF))
+}
+
+fn is_font_file(p: &std::path::Path) -> bool {
+    p.extension().is_some_and(|e| ["ttf", "otf", "ttc"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
 impl App {
     fn ui(&self) -> &Ui {
         self.ui.as_ref().expect("created")
     }
 
     fn save(&self) {
-        let _ = cfg::save(&self.paths.settings_file(), &self.settings);
+        if let Err(e) = cfg::save(&self.paths.settings_file(), &self.settings) {
+            self.say(&e.to_string());
+        }
+    }
+
+    fn say(&self, text: &str) {
+        self.ui().status.set_text(text);
     }
 
     fn cell(&self, w: Win) -> i32 {
@@ -173,6 +213,7 @@ impl App {
 
     fn show_block(&mut self, w: Win, i: usize) {
         let Some(b) = self.blocks.get(i) else { return };
+        self.block = i;
         self.cps = (b.start..=b.end).filter(|c| unicode::is_displayable(*c)).collect();
         self.top_row = 0;
         self.sel = self.cps.first().copied();
@@ -181,18 +222,40 @@ impl App {
         w.invalidate();
     }
 
+    /// Shows one character among its neighbours.
     fn jump_to(&mut self, w: Win, cp: u32) {
-        if let Some(i) = self.blocks.iter().position(|b| (b.start..=b.end).contains(&cp)) {
-            self.ui().blocks.select_only(i as i32);
-            self.show_block(w, i);
-            self.sel = Some(cp);
-            if let Some(pos) = self.cps.iter().position(|c| *c == cp) {
-                self.top_row = pos / self.cols(w);
+        match self.blocks.iter().position(|b| (b.start..=b.end).contains(&cp)) {
+            Some(i) => {
+                self.ui().blocks.select_only(i as i32);
+                self.show_block(w, i);
+                self.sel = Some(cp);
+                if let Some(pos) = self.cps.iter().position(|c| *c == cp) {
+                    self.scroll_to(w, (pos / self.cols(w)) as isize);
+                }
+                self.update_details();
             }
-            self.update_scroll(w);
-            self.update_details();
-            w.invalidate();
+            // Private use characters are in no block of the list.
+            None => self.show_list(w, vec![cp]),
         }
+    }
+
+    /// Shows characters of any blocks: none is selected then, so that a click on each of them does something.
+    fn show_list(&mut self, w: Win, cps: Vec<u32>) {
+        let clear = LVITEMW { stateMask: LVIS_SELECTED, state: LIST_VIEW_ITEM_STATE_FLAGS(0), ..Default::default() };
+        // SAFETY: message to our own list, with data that outlives the call; -1 means all rows.
+        unsafe {
+            SendMessageW(self.ui().blocks.0, LVM_SETITEMSTATE, Some(WPARAM(usize::MAX)), Some(LPARAM(&clear as *const _ as isize)));
+        }
+        self.cps = cps;
+        self.top_row = 0;
+        self.sel = self.cps.first().copied();
+        self.update_scroll(w);
+        self.update_details();
+        w.invalidate();
+    }
+
+    fn say_blocks(&self) {
+        self.say(&tr_args("blocks-count", &[("count", Arg::Str(num(self.blocks.len())))]));
     }
 
     fn update_scroll(&self, w: Win) {
@@ -226,8 +289,9 @@ impl App {
         match self.sel {
             Some(cp) => {
                 let name = unicode::name(cp);
+                let html = unicode::html(cp).map(|h| format!("  ·  {h}")).unwrap_or_default();
                 ui.name.set_text(if name.is_empty() { "—" } else { &name });
-                ui.info.set_text(&lbf_i18n::ltr(&format!("U+{cp:04X}  ·  {}  ·  {}  ·  &#x{cp:X};", unicode::block_name(cp), unicode::category(cp))));
+                ui.info.set_text(&lbf_i18n::ltr(&format!("U+{cp:04X}  ·  {}  ·  {}{html}", unicode::block_name(cp), unicode::category(cp))));
             }
             None => {
                 ui.name.set_text("");
@@ -237,21 +301,29 @@ impl App {
     }
 
     fn search(&mut self, w: Win) {
-        let q = self.ui().search.text();
-        let q = q.trim().to_string();
         if self.view == View::Fonts {
             self.fill_fonts();
             return;
         }
+        let q = self.ui().search.text();
         if q.is_empty() {
-            let i = self.ui().blocks.selected().first().copied().unwrap_or(0) as usize;
-            self.show_block(w, i);
+            self.ui().blocks.select_only(self.block as i32);
+            self.show_block(w, self.block);
+            self.say_blocks();
             return;
         }
-        if let Some(cp) = unicode::parse_code(&q) {
-            self.jump_to(w, cp);
-            return;
-        }
+        let first = match unicode::parse_query(&q) {
+            Query::Chars(v) => {
+                self.say(&counted("found", v.len(), &[]));
+                match v[..] {
+                    [cp] => self.jump_to(w, cp),
+                    _ => self.show_list(w, v),
+                }
+                return;
+            }
+            Query::Either(cp) => Some(cp),
+            Query::Name => None,
+        };
         let Some(names) = self.names.clone() else {
             if !self.names_loading {
                 self.names_loading = true;
@@ -260,37 +332,31 @@ impl App {
                     h.post(MSG_NAMES, unicode::all_names());
                 });
             }
-            self.ui().status.set_text(&tr("loading-names"));
+            self.say(&tr("loading-names"));
             return;
         };
         let words: Vec<String> = q.to_uppercase().split_whitespace().map(String::from).collect();
-        self.cps = names.iter().filter(|(_, n)| words.iter().all(|wd| n.contains(wd.as_str()))).take(MAX_RESULTS).map(|(c, _)| *c).collect();
-        self.top_row = 0;
-        self.sel = self.cps.first().copied();
-        let n = self.cps.len();
-        self.ui().status.set_text(&tr_args("found", &[("count", Arg::Str(num(n)))]));
-        self.update_scroll(w);
-        self.update_details();
-        w.invalidate();
+        let by_name = names.iter().filter(|(c, n)| Some(*c) != first && words.iter().all(|wd| n.contains(wd.as_str()))).map(|(c, _)| *c);
+        let found: Vec<u32> = first.into_iter().chain(by_name).collect();
+        self.say(&counted("found", found.len(), &[]));
+        self.show_list(w, found);
     }
 
     fn fill_fonts(&mut self) {
         let Some(ui) = &self.ui else { return };
         let q = ui.search.text().to_lowercase();
-        let allowed: Option<Vec<String>> = self.font_filter_cp.map(|cp| fonts::families_with(cp, &self.families));
         self.shown_fonts = (0..self.families.len())
             .filter(|i| q.is_empty() || self.families[*i].to_lowercase().contains(&q))
-            .filter(|i| allowed.as_ref().is_none_or(|a| a.contains(&self.families[*i])))
+            .filter(|i| self.font_filter.as_ref().is_none_or(|(_, a)| a.contains(&self.families[*i])))
             .collect();
         ui.fonts.clear();
         for i in &self.shown_fonts {
             ui.fonts.push_row(&[&self.families[*i]]);
         }
-        let status = match self.font_filter_cp {
-            Some(cp) => {
-                tr_args("fonts-with", &[("count", Arg::Str(num(self.shown_fonts.len()))), ("char", Arg::from(format!("{} U+{cp:04X}", unicode::ch(cp))))])
-            }
-            None => tr_args("fonts-count", &[("count", Arg::Str(num(self.shown_fonts.len())))]),
+        let n = self.shown_fonts.len();
+        let status = match &self.font_filter {
+            Some((cp, _)) => counted("fonts-with", n, &[("char", Arg::from(lbf_i18n::ltr(&format!("{} U+{cp:04X}", unicode::ch(*cp)))))]),
+            None => counted("fonts-count", n, &[]),
         };
         ui.status.set_text(&status);
         if let Some(pos) = self.shown_fonts.iter().position(|i| self.families[*i] == self.settings.face) {
@@ -318,8 +384,7 @@ impl App {
         if !chars {
             self.fill_fonts();
         } else {
-            let n = self.blocks.len();
-            ui.status.set_text(&tr_args("blocks-count", &[("count", Arg::Str(num(n)))]));
+            self.say_blocks();
         }
         let r = w.client_rect();
         self.layout(w, r);
@@ -354,7 +419,7 @@ impl App {
                     SetTextColor(dc, if Some(*cp) == self.sel { COLORREF(0xFFFFFF) } else { pal.fg });
                     let mut t: Vec<u16> = unicode::ch(*cp).encode_utf16().collect();
                     let mut rc2 = rc;
-                    DrawTextW(dc, &mut t, &mut rc2, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    DrawTextW(dc, &mut t, &mut rc2, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | reading(false));
                 }
                 SelectObject(dc, op);
                 let _ = DeleteObject(HGDIOBJ(pen.0));
@@ -371,7 +436,7 @@ impl App {
                     SetTextColor(dc, pal.fg);
                     let mut t: Vec<u16> = unicode::ch(cp).encode_utf16().collect();
                     let mut rc = RECT { left: d.x, top: d.y, right: d.right(), bottom: d.bottom() };
-                    DrawTextW(dc, &mut t, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    DrawTextW(dc, &mut t, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | reading(false));
                     SelectObject(dc, ob);
                     let _ = DeleteObject(HGDIOBJ(big.0));
                 }
@@ -390,7 +455,7 @@ impl App {
                     SetTextColor(dc, if i == 0 { pal.accent } else { pal.fg });
                     let mut t: Vec<u16> = line.encode_utf16().collect();
                     let mut rc = RECT { left: p.x, top: y, right: p.right(), bottom: p.bottom() };
-                    let h = DrawTextW(dc, &mut t, &mut rc, DT_LEFT | DT_TOP | DT_NOPREFIX | DT_WORDBREAK | DT_END_ELLIPSIS);
+                    let h = DrawTextW(dc, &mut t, &mut rc, DT_LEFT | DT_TOP | DT_NOPREFIX | DT_WORDBREAK | DT_END_ELLIPSIS | reading(reads_rtl(line)));
                     SelectObject(dc, old);
                     let _ = DeleteObject(HGDIOBJ(font.0));
                     y += h + w.s(6);
@@ -407,13 +472,51 @@ impl App {
         if x < g.x || y < g.y || x >= g.x + self.cols(w) as i32 * self.cell(w) || y >= g.bottom() {
             return None;
         }
+        // The strip under the last whole row is empty.
+        if y >= g.y + self.visible_rows(w) as i32 * self.cell(w) {
+            return None;
+        }
         let (c, r) = (((x - g.x) / self.cell(w)) as usize, ((y - g.y) / self.cell(w)) as usize);
         self.cps.get((self.top_row + r) * self.cols(w) + c).copied()
     }
 
     fn copy(&self, w: Win, text: &str) {
-        lbf_win::clipboard::set_text(Some(w.hwnd), text);
-        self.ui().status.set_text(&tr_args("copied", &[("text", Arg::from(lbf_i18n::ltr(text)))]));
+        // U+0000 ends a text, so there is nothing to copy.
+        let done = !text.starts_with('\0') && lbf_win::clipboard::set_text(Some(w.hwnd), text);
+        self.say(&if done { tr_args("copied", &[("text", Arg::from(lbf_i18n::ltr(text)))]) } else { tr("not-copied") });
+    }
+
+    fn install(&mut self, w: Win, files: &[std::path::PathBuf]) {
+        let store = Store::user();
+        let (mut done, mut failed) = (Vec::new(), Vec::new());
+        for f in files {
+            match store.install(f) {
+                Ok(n) => done.push(n),
+                Err(e) => failed.push(format!("{}\n{e}", lbf_i18n::ltr(&f.display().to_string()))),
+            }
+        }
+        if !done.is_empty() {
+            fonts::notify_font_change();
+            self.reload_fonts();
+            self.say(&tr_args("installed", &[("fonts", Arg::from(done.join(", ")))]));
+        }
+        if !failed.is_empty() {
+            // A message box does not scroll.
+            if failed.len() > 8 {
+                failed.truncate(8);
+                failed.push("…".into());
+            }
+            dialogs::message(Some(w.hwnd), &failed.join("\n\n"), &tr("app-title"), Icon::Warning);
+        }
+    }
+
+    /// The installed fonts have changed.
+    fn reload_fonts(&mut self) {
+        self.families = fonts::families();
+        if let Some((cp, _)) = self.font_filter {
+            self.font_filter = Some((cp, fonts::families_with(cp, &self.families)));
+        }
+        self.fill_fonts();
     }
 
     fn init_data(&mut self, w: Win) {
@@ -422,6 +525,10 @@ impl App {
             self.ui().blocks.push_row(&[&b.name]);
         }
         self.families = fonts::families();
+        // The chosen font may have been uninstalled; Windows would show some other one without a word.
+        if !self.families.contains(&self.settings.face) {
+            self.settings.face = Settings::default().face;
+        }
         self.ui().blocks.select_only(0);
         self.show_block(w, 0);
         self.apply_view(w);
@@ -472,6 +579,7 @@ impl Handler for App {
             uninstall: Ctl::button(w, ID_UNINSTALL, &tr("uninstall")),
             status,
         });
+        self.on_theme_changed(w);
         // Block table and font list right after the window appears (keeps start-up fast).
         w.handle().signal(MSG_INIT, 0);
     }
@@ -528,20 +636,29 @@ impl Handler for App {
         }
         f.newline();
         f.place_fill(&ui.status, lh);
-        self.update_scroll(w);
+        // Rows are longer or shorter now: stay inside the list.
+        if self.view == View::Chars {
+            self.scroll_to(w, self.top_row as isize);
+        }
     }
 
     fn on_command(&mut self, w: Win, id: u16, code: u16) {
         match id {
             ID_VIEW_CHARS | ID_VIEW_FONTS => {
                 self.view = if id == ID_VIEW_CHARS { View::Chars } else { View::Fonts };
+                self.font_filter = None;
                 self.ui().search.set_text("");
                 self.apply_view(w);
+                // The search box is empty again: show the character in its block, not old results.
+                if let (View::Chars, Some(cp)) = (self.view, self.sel) {
+                    self.jump_to(w, cp);
+                }
             }
             ID_SEARCH if code == EN_CHANGE as u16 => self.search(w),
             ID_SAMPLE if code == EN_CHANGE as u16 => {
                 self.settings.sample = self.ui().sample.text();
-                self.save();
+                self.unsaved = true;
+                w.set_timer(TIMER_SAVE, 500);
                 w.invalidate();
             }
             ID_COPY => {
@@ -552,7 +669,8 @@ impl Handler for App {
             ID_COPY_AS => {
                 let Some(cp) = self.sel else { return };
                 let f = unicode::formats(cp);
-                let items: Vec<Option<(u16, String)>> = f.iter().enumerate().map(|(i, (k, v))| Some((900 + i as u16, format!("{k}\t{v}")))).collect();
+                let items: Vec<Option<(u16, String)>> =
+                    f.iter().enumerate().map(|(i, (k, v))| Some((900 + i as u16, format!("{k}\t{}", lbf_i18n::ltr(v))))).collect();
                 let refs: Vec<tray::MenuItem> = items.iter().map(|i| i.as_ref().map(|(id, s)| (*id, s.as_str()))).collect();
                 if let Some(c) = tray::popup_menu(w.hwnd, &refs) {
                     let text = f[(c - 900) as usize].1.clone();
@@ -560,7 +678,8 @@ impl Handler for App {
                 }
             }
             ID_WHICH_FONTS => {
-                self.font_filter_cp = self.sel;
+                let Some(cp) = self.sel else { return };
+                self.font_filter = Some((cp, fonts::families_with(cp, &self.families)));
                 self.view = View::Fonts;
                 self.ui().search.set_text("");
                 self.apply_view(w);
@@ -568,39 +687,35 @@ impl Handler for App {
             ID_USE_FONT => {
                 if let Some(f) = self.selected_family() {
                     self.settings.face = f;
+                    self.say(&tr_args("using-font", &[("font", Arg::from(self.settings.face.clone()))]));
                     self.save();
-                    self.ui().status.set_text(&tr_args("using-font", &[("font", Arg::from(self.settings.face.clone()))]));
                 }
             }
             ID_INSTALL => {
-                let files = dialogs::open_files(Some(w.hwnd), &tr("install"), &[("Fonts", "*.ttf;*.otf;*.ttc")], true);
-                let mut done = Vec::new();
-                for f in files {
-                    match fonts::install_for_user(&f) {
-                        Ok(n) => done.push(n),
-                        Err(e) => dialogs::message(Some(w.hwnd), &format!("{}\n{e}", f.display()), &tr("app-title"), Icon::Warning),
-                    }
-                }
-                if !done.is_empty() {
-                    self.families = fonts::families();
-                    self.fill_fonts();
-                    self.ui().status.set_text(&tr_args("installed", &[("fonts", Arg::from(done.join(", ")))]));
-                }
+                let files = dialogs::open_files(Some(w.hwnd), &tr("install"), &[(&tr("view-fonts"), "*.ttf;*.otf;*.ttc")], true);
+                self.install(w, &files);
             }
             ID_UNINSTALL => {
-                let user = fonts::user_fonts();
+                let store = Store::user();
+                let mut user = store.list();
+                user.sort_by_key(|u| u.0.to_lowercase());
                 if user.is_empty() {
                     dialogs::message(Some(w.hwnd), &tr("no-user-fonts"), &tr("app-title"), Icon::Info);
                     return;
                 }
-                let items: Vec<Option<(u16, String)>> = user.iter().enumerate().map(|(i, (n, _))| Some((900 + i as u16, n.clone()))).collect();
+                let items: Vec<Option<(u16, String)>> = user.iter().enumerate().map(|(i, (n, _))| Some((900 + i as u16, lbf_i18n::ltr(n)))).collect();
                 let refs: Vec<tray::MenuItem> = items.iter().map(|i| i.as_ref().map(|(id, s)| (*id, s.as_str()))).collect();
                 if let Some(c) = tray::popup_menu(w.hwnd, &refs) {
                     let (n, p) = &user[(c - 900) as usize];
-                    if dialogs::ask_yes_no(Some(w.hwnd), &tr_args("confirm-uninstall", &[("font", Arg::from(n.clone()))]), &tr("app-title")) {
-                        let _ = fonts::uninstall_for_user(n, p);
-                        self.families = fonts::families();
-                        self.fill_fonts();
+                    let ask = if store.owns(n, p) { "confirm-uninstall" } else { "confirm-unlist" };
+                    if dialogs::ask_yes_no(Some(w.hwnd), &tr_args(ask, &[("font", Arg::from(n.clone()))]), &tr("app-title")) {
+                        let r = store.uninstall(n, p, |f| lbf_win::fileinfo::recycle(Some(w.hwnd), f));
+                        fonts::notify_font_change();
+                        self.reload_fonts();
+                        match r {
+                            Ok(()) => self.say(&tr_args("uninstalled", &[("font", Arg::from(n.clone()))])),
+                            Err(e) => dialogs::message(Some(w.hwnd), &e, &tr("app-title"), Icon::Warning),
+                        }
                     }
                 }
             }
@@ -611,7 +726,8 @@ impl Handler for App {
     fn on_slider(&mut self, w: Win, id: u16, pos: u32) {
         if id == ID_SIZE {
             self.settings.size = pos;
-            self.save();
+            self.unsaved = true;
+            w.set_timer(TIMER_SAVE, 500);
             w.invalidate();
         }
     }
@@ -622,10 +738,13 @@ impl Handler for App {
             (ID_BLOCKS, NM_CUSTOMDRAW) => Some(ui.blocks.custom_draw(lparam, None)),
             (ID_FONTS, NM_CUSTOMDRAW) => Some(ui.fonts.custom_draw(lparam, None)),
             (ID_BLOCKS, LVN_ITEMCHANGED) => {
-                if let Some(i) = ui.blocks.selected().first().map(|i| *i as usize)
-                    && ui.search.text().trim().is_empty()
-                {
+                // SAFETY: this notification carries an NMLISTVIEW.
+                let c = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
+                if c.uNewState & LVIS_SELECTED.0 != 0 && c.uOldState & LVIS_SELECTED.0 == 0 {
+                    let i = c.iItem as usize;
+                    ui.search.set_text("");
                     self.show_block(w, i);
+                    self.say_blocks();
                 }
                 None
             }
@@ -706,16 +825,29 @@ impl Handler for App {
     }
 
     fn on_drop_files(&mut self, w: Win, files: Vec<std::path::PathBuf>) {
-        let fonts_only: Vec<_> =
-            files.into_iter().filter(|f| f.extension().is_some_and(|e| ["ttf", "otf", "ttc"].contains(&e.to_string_lossy().to_lowercase().as_str()))).collect();
-        if !fonts_only.is_empty()
-            && dialogs::ask_yes_no(Some(w.hwnd), &tr_args("confirm-install", &[("count", Arg::Str(num(fonts_only.len())))]), &tr("app-title"))
-        {
-            for f in &fonts_only {
-                let _ = fonts::install_for_user(f);
-            }
-            self.families = fonts::families();
-            self.fill_fonts();
+        let fonts_only: Vec<_> = files.into_iter().filter(|f| is_font_file(f)).collect();
+        if !fonts_only.is_empty() && dialogs::ask_yes_no(Some(w.hwnd), &counted("confirm-install", fonts_only.len(), &[]), &tr("app-title")) {
+            self.install(w, &fonts_only);
         }
+    }
+
+    fn on_theme_changed(&mut self, _w: Win) {
+        // A scroll bar of its own takes the colors of the one in a list.
+        lbf_ui::theme::apply_control(self.ui().scroll.0, lbf_ui::theme::CtlKind::ListView);
+    }
+
+    fn on_timer(&mut self, w: Win, id: usize) {
+        if id == TIMER_SAVE {
+            w.kill_timer(TIMER_SAVE);
+            self.unsaved = false;
+            self.save();
+        }
+    }
+
+    fn on_close(&mut self, _w: Win) -> bool {
+        if self.unsaved {
+            self.save();
+        }
+        true
     }
 }
