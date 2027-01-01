@@ -26,4 +26,15 @@ Portable: download the zip from [Releases](https://github.com/LBF-Tools/lbf-glyp
 `lbfglyph.exe`. The program is not signed yet, so Windows SmartScreen may warn on first start; `SHA256SUMS` on the release
 page lets you check the download.
 
+## Uninstall
+
+1. Fonts you installed with it stay. To remove one, use **Uninstall a font…** first.
+2. Close the program and delete the folder you extracted it to.
+3. To delete your settings and data too, delete `%APPDATA%\LBF\glyph` and `%LOCALAPPDATA%\LBF\glyph`, as far as they exist.
+
+With a file named `portable` next to the program, its data is in the `data` folder there instead. Preferences shared by all LBF
+tools are in `%APPDATA%\LBF\common.toml`.
+
+[Code signing policy](https://github.com/LBF-Tools/.github/blob/main/CODE_SIGNING.md) · [Privacy](https://github.com/LBF-Tools/.github/blob/main/PRIVACY.md)
+
 MIT License.
